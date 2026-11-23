@@ -1,0 +1,7 @@
+sample_id	group	role
+SRR31437335	healthy	control
+SRR31437336	healthy	control
+SRR31437337	healthy	control
+SRR31437328	diseased	test
+SRR31437329	diseased	test
+SRR31437330	diseased	test
