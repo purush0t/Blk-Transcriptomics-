@@ -1,0 +1,21 @@
+name: rna-seq-pipeline
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - python>=3.10
+  - pip
+  - samtools>=1.17
+  - star>=2.7
+  - fastqc>=0.12
+  - fastp>=0.23
+  - pigz
+  - wget
+  - curl
+  - r-base>=4.3
+  - r-ggplot2
+  - r-ggrepel
+  - bioconductor-deseq2
+  - bioconductor-clusterprofiler
+  - bioconductor-org.hs.eg.db
+  - bioconductor-enrichplot
