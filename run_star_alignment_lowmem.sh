@@ -2,8 +2,8 @@
 # Run STAR alignment sequentially for every FastP paired-end sample.
 #
 # Strategy (from STAR_cmd2): STAR --outSAMtype BAM Unsorted + samtools sort
-# (-m 2G) + samtools index.  STAR's BAM sorting is skipped, which is what
-# filled the disk previously (66 GB of _STARtmp/BAMsort chunks).
+# (-m 1G by default) + samtools index.  STAR's BAM sorting is skipped, which is
+# what filled the disk previously (66 GB of _STARtmp/BAMsort chunks).
 #
 # Disk saving: by default the unsorted BAM is streamed directly into
 # samtools sort, so the large intermediate BAM is never written to disk.
@@ -12,12 +12,13 @@
 #
 # Usage: ./run_star_alignment_lowmem.sh [project_directory] [genome_directory]
 #
-# Optional environment variables:
-#   STAR_THREADS=12      threads for STAR
-#   SORT_THREADS=12      threads for samtools sort/index
-#   SORT_RAM=2G          max RAM per samtools sort thread
+# Optional environment variables (defaults are memory-safe for ~59-64 GB RAM):
+#   STAR_THREADS=8       threads for STAR
+#   SORT_THREADS=4       threads for samtools sort/index
+#   SORT_RAM=1G          max RAM per samtools sort thread
 #   SORT_MODE=stream     stream=default, file=write unsorted BAM first
-#   MIN_FREE_GB=60       stop if free disk space drops below this (GiB)
+#   MIN_FREE_GB=20       stop if free disk space drops below this (GiB)
+#   STAR_MEM_GB=36       assumed STAR RSS for the preflight memory check
 #   DRY_RUN=1            print commands without running them
 
 set -uo pipefail
@@ -29,6 +30,7 @@ Usage: run_star_alignment_lowmem.sh [project_directory] [genome_directory]
 Defaults:
   project_directory  .
   genome_directory   /home/hbp/Documents/rna_seq/alignment/genomeDir
+  STAR_THREADS=8, SORT_THREADS=4, SORT_RAM=1G, MIN_FREE_GB=20
 
 Finds *_read1.fastq.gz / *_read2.fastq.gz pairs below the project directory,
 aligns them one at a time and writes results to each sample's
@@ -51,11 +53,11 @@ fi
 
 project_dir=${1:-.}
 genome_dir=${2:-/home/hbp/Documents/rna_seq/alignment/genomeDir}
-star_threads=${STAR_THREADS:-12}
-sort_threads=${SORT_THREADS:-12}
-sort_ram=${SORT_RAM:-2G}
+star_threads=${STAR_THREADS:-8}
+sort_threads=${SORT_THREADS:-4}
+sort_ram=${SORT_RAM:-1G}
 sort_mode=${SORT_MODE:-stream}
-min_free_gb=${MIN_FREE_GB:-60}
+min_free_gb=${MIN_FREE_GB:-20}
 
 case $sort_mode in
     stream|file) ;;
@@ -81,6 +83,27 @@ if [[ ${DRY_RUN:-0} != 1 ]]; then
             exit 127
         fi
     done
+fi
+
+# STAR and samtools sort run at the same time, so their memory adds up.
+# Refuse to start when the estimated peak would exhaust RAM (this is what
+# OOM-killed STAR on this machine with the old 12/12/2G defaults).
+if [[ ${DRY_RUN:-0} != 1 && -r /proc/meminfo ]]; then
+    star_mem_gb=${STAR_MEM_GB:-36}
+    sort_ram_mb=${sort_ram%[GgMmKk]}
+    case $sort_ram in
+        *[Gg]) sort_ram_mb=$(( sort_ram_mb * 1024 )) ;;
+        *[Kk]) sort_ram_mb=$(( sort_ram_mb / 1024 )) ;;
+    esac
+    avail_gb=$(awk '/MemAvailable/ { print int($2 / 1024 / 1024) }' /proc/meminfo)
+    peak_gb=$(( star_mem_gb + (sort_threads * sort_ram_mb + 1023) / 1024 ))
+    if (( peak_gb + 4 > avail_gb )); then
+        echo "Error: estimated peak memory ${peak_gb} GiB (STAR ~${star_mem_gb} GiB + sort ${sort_threads}x${sort_ram})" >&2
+        echo "       exceeds available RAM ${avail_gb} GiB (4 GiB safety margin)." >&2
+        echo "       Lower SORT_THREADS/SORT_RAM or STAR_THREADS (e.g. 8/4/1G)." >&2
+        exit 2
+    fi
+    echo "Memory preflight: ~${peak_gb} GiB peak vs ${avail_gb} GiB available"
 fi
 
 status_log=$project_dir/alignment_status.log

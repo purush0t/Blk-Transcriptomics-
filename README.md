@@ -13,15 +13,19 @@ worked example at the end.
 
 ### 1.1 Software
 
-**Recommended (conda / mamba):**
+With Micromamba on your `PATH`, run these commands from the project directory.
+The root prefix stores the environment and package cache in `.micromamba/`.
+[Micromamba installation guide](https://mamba.readthedocs.io/en/stable/installation/micromamba-installation.html)
 
 ```bash
-conda env create -f environment.yml
-conda activate rna-seq-pipeline
+export MAMBA_ROOT_PREFIX="$PWD/.micromamba"
+micromamba create --yes --strict-channel-priority --file environment.yml
+eval "$(micromamba shell hook --shell bash)"
+micromamba activate rna-seq-pipeline
 ```
 
 This installs Python, STAR, samtools, FastQC, fastp, pigz, R 4.3+, DESeq2,
-clusterProfiler, org.Hs.eg.db, enrichplot and ggplot2.
+clusterProfiler, org.Hs.eg.db, enrichplot, ggplot2 and ggrepel.
 
 **Alternative (Ubuntu/Debian system packages + R):**
 
@@ -29,9 +33,8 @@ clusterProfiler, org.Hs.eg.db, enrichplot and ggplot2.
 sudo bash install_dependencies.sh
 ```
 
-If `STAR --version` fails, install STAR from conda (`conda install -c bioconda star`)
-or from a prebuilt release on <https://github.com/alexdobin/STAR/releases> and put
-it on your `PATH`.
+If `STAR --version` fails with the system package setup, download a prebuilt
+release and put it on your `PATH`. [STAR releases](https://github.com/alexdobin/STAR/releases)
 
 Verify:
 
@@ -41,7 +44,7 @@ samtools --version | head -1
 fastqc --version
 fastp --version
 python3 --version
-Rscript -e 'for (p in c("DESeq2","clusterProfiler","org.Hs.eg.db","enrichplot","ggplot2")) cat(p, requireNamespace(p, quietly=TRUE), "\n")'
+Rscript -e 'for (p in c("DESeq2","clusterProfiler","org.Hs.eg.db","enrichplot","ggplot2","ggrepel")) cat(p, requireNamespace(p, quietly=TRUE), "\n")'
 ```
 
 The count-matrix script uses only the Python standard library, so no Python
@@ -71,12 +74,25 @@ STAR --runThreadN 12 --runMode genomeGenerate \
 | Step | Threads | RAM | Disk |
 |---|---|---|---|
 | FastQC / fastp | 9–11 | low | ~20 GB FASTQ per sample |
-| STAR + sort | 12 | ~35 GB for human genome | sorted BAM ~10–15 GB/sample; sort temp up to `threads × -m` (24 GB here) |
+| STAR + sort | 8 + 4 default | STAR ~35 GB for human genome; sort up to `threads × -m` (4 GB at defaults) | sorted BAM ~10–15 GB/sample; sort temp up to `threads × -m` on disk |
 | DESeq2 / ORA | 1–2 | a few GB | small |
 
 The alignment script streams STAR's unsorted BAM directly into `samtools sort`,
 so the large intermediate BAM is never written to disk. Sort temp files go to
 disk (`/tmp` here is a 30 GB tmpfs, so `-T` points to the sample's output dir).
+**STAR and sort run at the same time**, so their memory adds up. The script now
+defaults to `STAR_THREADS=8 SORT_THREADS=4 SORT_RAM=1G MIN_FREE_GB=20`, which
+keeps the peak near 40 GB, and performs a memory preflight check that aborts
+with a clear message if the estimated peak exceeds `MemAvailable`. Override the
+defaults if your machine has more RAM:
+
+```bash
+STAR_THREADS=12 SORT_THREADS=8 SORT_RAM=2G \
+  bash run_star_alignment_lowmem.sh . /path/to/genomeDir
+```
+
+The low-memory defaults finished a 158 M-pair sample in ~33 min on the 59 GiB
+test machine.
 
 ---
 
@@ -103,11 +119,22 @@ Requirements:
 
 ## 3. Quick start
 
-From the project directory:
+From the project directory with `rna-seq-pipeline` active:
 
 ```bash
 ./run_pipeline.sh . /path/to/genomeDir all
 ```
+
+To run from a fresh shell or a job script, use `micromamba run` from the project
+directory. [Micromamba user guide](https://mamba.readthedocs.io/en/stable/user_guide/micromamba.html)
+
+```bash
+micromamba --root-prefix "$PWD/.micromamba" run -n rna-seq-pipeline \
+  bash run_pipeline.sh . /path/to/genomeDir all
+```
+
+The same `micromamba run` prefix works with `bash run_qc.sh`,
+`bash run_star_alignment.sh`, and `bash run_star_alignment_lowmem.sh`.
 
 Or run one step at a time (recommended the first time):
 
@@ -192,6 +219,14 @@ from the count matrix header; edit the `group`/`role` columns before rerunning.
 DESeq2 settings: design `~ condition`, pre-filter `rowSums(counts) > 1`,
 contrast `test vs control`, DEGs at `padj <= 0.05` and `|log2FC| >= 2`.
 GO-BP and KEGG ORA use all tested genes as background and BH adjustment.
+Enrichment barplots wrap long term names onto multiple lines and automatically
+resize the canvas to the number of terms plotted, so the y-axis labels do not
+overlap. Change `max_terms` (default 20) or `wrap_width` (default 60) in the
+`save_barplot()` calls in `code.R` to alter this.
+The volcano plot labels the significant DEGs with gene symbols using
+`ggrepel`, which prevents label collisions. `label_top_n` in `code.R` controls
+how many are labelled (default: all 51 significant genes; set it lower for a
+cleaner plot, since all ~44,000 dots cannot be labelled readably).
 
 ---
 
@@ -219,6 +254,7 @@ grep -E 'Samples:|Contrast:|Genes after|Significant DEGs' 03_deseq2/results/run.
 | `gzip: unexpected end of file` / FASTQ quality-length error | The FASTQ is truncated. Re-download it, or trim both mates to the last complete synchronized record (see `repair_SRR31437337_fastq.sh` in this project). |
 | STAR run filled the disk with `_STARtmp/BAMsort` files | Use `run_star_alignment_lowmem.sh` (unsorted BAM streamed to `samtools sort`, `-m 2G`, `-T` on disk, not tmpfs). Delete leftover `_STARtmp`/`_STARpass1` directories from the failed run. |
 | `samtools sort: Cannot allocate memory` | Reduce `SORT_RAM` (e.g. `1G`) or `SORT_THREADS`; total sort RAM ≈ threads × SORT_RAM. |
+| STAR shows `Killed` and sort says `truncated file` | The OOM killer stopped STAR mid-stream. Peak RAM = STAR (~35 GB) + sort threads × `SORT_RAM`. Use `STAR_THREADS=8 SORT_THREADS=4 SORT_RAM=1G`; the failed status log is backed up in `alignment_logs/`. |
 | No reads / wrong strand counts | Choose the correct `COUNT_COLUMN` (1 unstranded, 2 forward, 3 reverse; Illumina TruSeq-style libraries are often reverse, column 3). |
 | `bitr` fails to map gene IDs | The GTF gene IDs must be Ensembl `ENSG...` IDs matching the `org.Hs.eg.*` package for the organism. |
 | KEGG enrichment fails | `enrichKEGG` downloads annotation from `rest.kegg.jp`; internet access is required. |
